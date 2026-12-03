@@ -578,11 +578,20 @@ class UserTagProcessor:
                    if k in previous_tags and previous_tags[k] != v}
         removed = [k for k in previous_tags if k not in merged_tags]
 
-        diff_path = os.path.join(os.path.dirname(os.path.abspath(output_js_path)), 'id_tags.diff.json')
+        output_dir = os.path.dirname(os.path.abspath(output_js_path))
+        # id_tags.json 是反馈合并的源数据，不能用含反馈的结果覆盖。
+        full_path = os.path.join(output_dir, 'id_tags.full.json')
+        full_bytes = json.dumps(merged_tags, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        with open(full_path, 'wb') as f:
+            f.write(full_bytes)
+
+        diff_path = os.path.join(output_dir, 'id_tags.diff.json')
         payload = {
             'generatedAt': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
             'baseSha256': previous_sha,
             'targetSha256': target_sha,
+            # CDN 可能在两次请求间切换版本；消费者按实际收到的全量文件字节校验。
+            'fullSha256': hashlib.sha256(full_bytes).hexdigest(),
             'counts': {'total': len(merged_tags), 'added': len(added),
                        'changed': len(changed), 'removed': len(removed)},
             'added': added,
