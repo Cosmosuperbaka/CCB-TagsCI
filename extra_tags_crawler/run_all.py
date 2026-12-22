@@ -27,8 +27,6 @@ def run_crawlers(root: Path) -> list[str]:
         print(f"\n[运行] {name}", flush=True)
         if subprocess.run([sys.executable, str(crawler)], env=env).returncode != 0:
             failed.append(name)
-            if os.environ.get("GITHUB_ACTIONS"):
-                print(f"::error title=Extra Tags 爬虫失败::{name}，已保留原有数据", flush=True)
 
     print(f"\n总计 {len(crawlers)} 个，成功 {len(crawlers) - len(failed)} 个，失败 {len(failed)} 个。")
     for name in failed:
@@ -36,5 +34,13 @@ def run_crawlers(root: Path) -> list[str]:
     return failed
 
 
+def main() -> int:
+    failed = run_crawlers(CRAWLER_ROOT)
+    if os.environ.get("GITHUB_ACTIONS"):
+        for name in failed:
+            print(f"::error title=Extra Tags 爬虫失败::{name}，已保留原有数据")
+    return 1 if failed else 0
+
+
 if __name__ == "__main__":
-    sys.exit(1 if run_crawlers(CRAWLER_ROOT) else 0)
+    sys.exit(main())

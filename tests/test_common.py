@@ -1,3 +1,6 @@
+import contextlib
+import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -186,6 +189,20 @@ class RunAllTest(unittest.TestCase):
                 )
             self.assertEqual(run_all.run_crawlers(root), ["a"])
             self.assertTrue((root / "b.done").exists())
+
+    def test_failure_is_annotated_only_by_the_real_run(self):
+        """测试也在 Actions 里跑，run_crawlers 自己输出标注会让每次运行都多一条假报错。"""
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "a").mkdir()
+            (Path(temp) / "a" / "crawler.py").write_text("raise SystemExit(3)", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    run_all.run_crawlers(Path(temp))
+                self.assertNotIn("::error", output.getvalue())
+                with contextlib.redirect_stdout(io.StringIO()) as output, \
+                        mock.patch.object(run_all, "run_crawlers", return_value=["a"]):
+                    self.assertEqual(run_all.main(), 1)
+                self.assertIn("::error title=Extra Tags 爬虫失败::a", output.getvalue())
 
     def test_crawlers_import_without_pythonpath(self):
         script = Path(run_all.__file__).parent / "Honkai Star Rail(360097)" / "crawler.py"
