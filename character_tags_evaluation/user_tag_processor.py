@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import hashlib
 import logging
@@ -95,27 +96,11 @@ class UserTagProcessor:
             '4K', 'jump', 'JUMP', '单行本', '连载', '完结', '咕咕嘎嘎'
         }
 
-    def connect(self) -> bool:
-        if not self.mongo_uri:
-            logger.warning("MONGODB_URI is not set. Cannot connect to MongoDB.")
-            return False
-        
-        try:
-            from pymongo import MongoClient
-            if self.client is None:
-                self.client = MongoClient(self.mongo_uri, serverSelectionTimeoutMS=5000)
-                self.db = self.client[self.db_name]
-                # Test connection
-                self.client.admin.command('ping')
-            return True
-        except ImportError:
-            logger.warning("pymongo package is not installed. MongoDB connection is disabled.")
-            return False
-        except Exception as e:
-            logger.warning(f"Failed to connect to MongoDB: {e}")
-            self.client = None
-            self.db = None
-            return False
+    def connect(self) -> None:
+        from pymongo import MongoClient
+        self.client = MongoClient(self.mongo_uri, serverSelectionTimeoutMS=20000)
+        self.db = self.client[self.db_name]
+        self.client.admin.command('ping')
 
     def close(self):
         if self.client is not None:
@@ -132,34 +117,39 @@ class UserTagProcessor:
             for k, v in tag_counts.items():
                 if k in self.conv:
                     k = self.conv[k]
-                normalized_tags[k] = v
+                # 同义标签的票数要相加，直接赋值会让后一个顶掉前一个
+                normalized_tags[k] = normalized_tags.get(k, 0) + v
             parsed[char_id] = normalized_tags
         return parsed
 
     def load_feedback_data(self, local_fallback_dir: str = None) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, int]]]:
-        """Loads character_tags and new_tags from MongoDB, or falls back to local JSON files."""
+        """读取玩家反馈与新标签提案。
+
+        读取失败必须报错：拿空反馈照常发布，等于把玩家的投票全部撤销。
+        配置了 MONGODB_URI 就只读数据库，本地文件仅供没有数据库时调试。
+        """
+        if self.mongo_uri:
+            character_tags, new_tags = self._load_mongo_feedback()
+        else:
+            logger.info("未设置 MONGODB_URI，改为读取本地反馈文件。")
+            character_tags, new_tags = self._load_local_feedback(local_fallback_dir)
+        if not character_tags:
+            raise RuntimeError("没有读到任何玩家反馈，拒绝用空反馈覆盖已发布的标签；请检查 MONGODB_URI 或本地反馈文件")
+        return character_tags, new_tags
+
+    def _load_mongo_feedback(self) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, int]]]:
+        try:
+            self.connect()
+            character_tags = self._parse_raw_documents(list(self.db['character_tags'].find()))
+            new_tags = self._parse_raw_documents(list(self.db['new_tags'].find()))
+        finally:
+            self.close()
+        logger.info(f"从 MongoDB 读取到 {len(character_tags)} 个角色的反馈、{len(new_tags)} 个角色的提案。")
+        return character_tags, new_tags
+
+    def _load_local_feedback(self, local_fallback_dir: Optional[str]) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, int]]]:
         character_tags = {}
         new_tags = {}
-
-        if self.connect():
-            try:
-                logger.info("Loading character_tags and new_tags from MongoDB...")
-                
-                # Fetch character_tags
-                char_tags_raw = list(self.db['character_tags'].find())
-                character_tags = self._parse_raw_documents(char_tags_raw)
-                logger.info(f"Loaded {len(character_tags)} entries from character_tags.")
-
-                # Fetch new_tags
-                new_tags_raw = list(self.db['new_tags'].find())
-                new_tags = self._parse_raw_documents(new_tags_raw)
-                logger.info(f"Loaded {len(new_tags)} entries from new_tags.")
-
-                self.close()
-                return character_tags, new_tags
-            except Exception as e:
-                logger.error(f"Error loading from MongoDB: {e}. Falling back to local files.")
-                self.close()
 
         # Fallback 1: Try ref/ CSV files (exported from MongoDB)
         ref_dir = os.path.join(self.project_root, 'ref')
@@ -232,38 +222,23 @@ class UserTagProcessor:
 
         return character_tags, new_tags
 
+    @staticmethod
+    def _parse_js_content(content: str) -> Dict[str, List[str]]:
+        start = content.find('{')
+        if start < 0 or 'idToTags' not in content[:start]:
+            raise ValueError("JS 内容里没有 idToTags 对象")
+        # 产物是「数字键: 字符串数组」，给键补上引号就是合法 JSON；键前必为 { 或行首，不会误伤标签文字
+        body = re.sub(r'(?m)^\s*(\d+)\s*:', r'"\1":', content[start + 1:content.rindex('}')])
+        return json.loads('{' + body.strip().rstrip(',') + '}')
+
     def parse_js_id_tags(self, js_path: str) -> Dict[str, List[str]]:
         if not os.path.exists(js_path):
             logger.warning(f"Existing JS file not found at {js_path}")
             return {}
-        
-        try:
-            with open(js_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-            
-            import re
-            match = re.search(r'idToTags\s*=\s*\{(.*?)\};', content, re.DOTALL)
-            if not match:
-                match = re.search(r'idToTags\s*=\s*\{(.*?)\}', content, re.DOTALL)
-            if not match:
-                logger.warning("Could not find idToTags object in JS content")
-                return {}
-                
-            body = match.group(1)
-            existing_tags = {}
-            for item in re.finditer(r'(\d+)\s*:\s*\[(.*?)\]', body):
-                char_id = item.group(1)
-                tags_str = item.group(2)
-                tags = []
-                if tags_str.strip():
-                    tags = [t.strip(' "\'') for t in tags_str.split(',')]
-                    tags = [t for t in tags if t]
-                existing_tags[char_id] = tags
-            logger.info(f"Loaded {len(existing_tags)} characters from existing JS file.")
-            return existing_tags
-        except Exception as e:
-            logger.error(f"Error parsing existing JS file: {e}")
-            return {}
+        with open(js_path, 'r', encoding='utf-8') as f:
+            existing_tags = self._parse_js_content(f.read())
+        logger.info(f"Loaded {len(existing_tags)} characters from existing JS file.")
+        return existing_tags
 
     def parse_js_id_tags_from_history(self, js_path: str) -> Dict[str, List[str]]:
         if not os.path.exists(js_path):
@@ -301,23 +276,7 @@ class UserTagProcessor:
                     encoding='utf-8'
                 )
                 
-                # Parse the file content from this commit
-                tags = {}
-                import re
-                match = re.search(r'idToTags\s*=\s*\{(.*?)\};', content, re.DOTALL)
-                if not match:
-                    match = re.search(r'idToTags\s*=\s*\{(.*?)\}', content, re.DOTALL)
-                if match:
-                    body = match.group(1)
-                    for item in re.finditer(r'(\d+)\s*:\s*\[(.*?)\]', body):
-                        char_id = item.group(1)
-                        tags_str = item.group(2)
-                        tags_lst = []
-                        if tags_str.strip():
-                            tags_lst = [t.strip(' "\'') for t in tags_str.split(',')]
-                            tags_lst = [t for t in tags_lst if t]
-                        tags[char_id] = tags_lst
-                        
+                tags = self._parse_js_content(content)
                 if len(tags) > 31000:
                     logger.info(f"Found complete tag set ({len(tags)} characters) in commit {commit}!")
                     return tags
@@ -555,7 +514,8 @@ class UserTagProcessor:
             f.write('export const idToTags = {\n')
             tags_js_lines = []
             for k, v in merged_tags.items():
-                tags_js_lines.append((k, ':[' + ','.join(map(lambda x: f'"{x}"', v)) + ']'))
+                # 标签来自玩家提交，必须转义，否则一个引号就能破坏甚至注入主站脚本
+                tags_js_lines.append((k, ':' + json.dumps(v, ensure_ascii=False, separators=(',', ':'))))
             tags_js_lines.sort(key=lambda x: int(x[0]))
             f.write(',\n'.join(map(lambda x: str(x[0]) + x[1], tags_js_lines)))
             f.write('\n};')
