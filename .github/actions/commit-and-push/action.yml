@@ -1,0 +1,49 @@
+name: 提交并推送
+description: 把指定路径的改动提交到目标分支，没有改动时跳过
+
+inputs:
+  directory:
+    description: 仓库所在目录
+    default: .
+  paths:
+    description: 要提交的路径，用空格分隔
+    required: true
+  branch:
+    description: 推送到的分支
+    required: true
+  message:
+    description: 提交信息
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ inputs.directory }}
+      env:
+        COMMIT_PATHS: ${{ inputs.paths }}
+        TARGET_BRANCH: ${{ inputs.branch }}
+        COMMIT_MESSAGE: ${{ inputs.message }}
+      run: |
+        git config user.name "Cosmosuperbaka"
+        git config user.email "Cosmosuperbaka@users.noreply.github.com"
+        read -ra paths <<< "$COMMIT_PATHS"
+        git add -- "${paths[@]}"
+        if git diff --staged --quiet; then
+          echo "没有改动，跳过提交。"
+          exit 0
+        fi
+        git commit --quiet -m "$COMMIT_MESSAGE"
+
+        # 任务运行期间目标分支可能有新提交，推送被拒时重新变基再试
+        for attempt in 1 2 3; do
+          git fetch --quiet origin "$TARGET_BRANCH"
+          git rebase --autostash FETCH_HEAD
+          if git push origin "HEAD:$TARGET_BRANCH"; then
+            exit 0
+          fi
+          echo "第 $attempt 次推送被拒绝，稍后重试。"
+          sleep $((attempt * 5))
+        done
+        echo "::error::推送到 $TARGET_BRANCH 失败"
+        exit 1

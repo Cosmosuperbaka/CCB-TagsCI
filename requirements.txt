@@ -1,0 +1,6 @@
+beautifulsoup4
+brotli
+pymongo
+python-dotenv
+requests
+tqdm

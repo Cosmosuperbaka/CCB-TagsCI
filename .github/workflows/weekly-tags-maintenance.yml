@@ -7,8 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: weekly-tags-maintenance-${{ github.ref }}
@@ -23,78 +22,61 @@ jobs:
   sync-guesser-fork:
     name: Sync Guesser Fork
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 10
     steps:
       - name: Sync Fork with Upstream via GitHub API
         env:
           GH_TOKEN: ${{ secrets.CI_TOKEN }}
         run: |
-          gh repo sync Cosmosuperbaka/anime-character-guessr --branch "$GUESSER_BRANCH"
+          if output="$(gh repo sync Cosmosuperbaka/anime-character-guessr --branch "$GUESSER_BRANCH" 2>&1)"; then
+            echo "$output"
+            exit 0
+          fi
+          echo "$output"
+          # 上游改过 workflow 文件时，没有 workflow 权限的令牌无法同步。标签更新只改数据文件，
+          # 不依赖这次同步，落后几个提交也能正常开 PR，所以只提示、不中断
+          if grep -q 'require the `workflow` scope' <<< "$output"; then
+            echo "::warning title=Fork 未同步::上游改动了 workflow 文件，CI_TOKEN 缺少 workflow 权限。请给令牌补上该权限，或手动同步一次 fork。"
+            exit 0
+          fi
+          exit 1
 
   merge-user-feedback:
     name: Merge User Feedback Tags
     needs: sync-guesser-fork
     uses: ./.github/workflows/merge-user-tags.yml
-    permissions:
-      contents: write
     secrets: inherit
 
   update-extra-tags:
     name: Update Extra Tags
     needs: merge-user-feedback
     uses: ./.github/workflows/update-extra-tags.yml
-    permissions:
-      contents: write
     secrets: inherit
-
-  # 标签此时已经同时推到 CCB-TagsCI 的 outputs/ 与 guesser fork 的
-  # client/src/data/，直接通知 BakaGame 立刻重建本地 sqlite，
-  # 不必干等它自己的「北京时间周一 05:00」定时任务。
-  # 需要 CI_TOKEN 对 Cosmosuperbaka/BakaGame 有 repo 权限；派发失败会显红，
-  # 但不影响已推送的标签——BakaGame 的定时任务仍会兜底重建。
-  notify-bakagame:
-    name: Trigger BakaGame Data Rebuild
-    needs:
-      - merge-user-feedback
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Dispatch bangumi-tags-updated
-        env:
-          GH_TOKEN: ${{ secrets.CI_TOKEN }}
-        run: |
-          gh api --method POST repos/Cosmosuperbaka/BakaGame/dispatches \
-            -f event_type=bangumi-tags-updated
 
   open-upstream-pr:
     name: Open Upstream Pull Request
     needs:
-      - sync-guesser-fork
       - merge-user-feedback
       - update-extra-tags
+    # 个别作品抓取失败时，其余标签已经推送，仍然要开 PR
+    if: ${{ !cancelled() && needs.merge-user-feedback.result == 'success' }}
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
+    timeout-minutes: 10
     steps:
-      - name: Open or update upstream pull request
+      - name: Open upstream pull request
         env:
           GH_TOKEN: ${{ secrets.CI_TOKEN }}
         run: |
           pr_number="$(gh api "repos/$GUESSER_UPSTREAM_REPOSITORY/pulls?state=open&head=Cosmosuperbaka:$GUESSER_BRANCH&base=$GUESSER_BRANCH" --jq '.[0].number // ""')"
           if [ -n "$pr_number" ]; then
-            gh pr edit "$pr_number" \
-              --repo "$GUESSER_UPSTREAM_REPOSITORY" \
-              --title "$PR_MESSAGE" \
-              --body "$PR_MESSAGE"
-            echo "Updated upstream PR #$pr_number."
+            # 新提交会自动进入未合并的 PR，标题和正文可能是手写的，不去改动
+            echo "上游 PR #$pr_number 尚未合并，本次提交已自动包含在内。"
             exit 0
           fi
 
           ahead_by="$(gh api "repos/$GUESSER_UPSTREAM_REPOSITORY/compare/$GUESSER_BRANCH...Cosmosuperbaka:$GUESSER_BRANCH" --jq '.ahead_by')"
           if [ "$ahead_by" = "0" ]; then
-            echo "No Guesser Repository changes to open as an upstream PR."
+            echo "没有领先上游的提交，不需要开 PR。"
             exit 0
           fi
 
