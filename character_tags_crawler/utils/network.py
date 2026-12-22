@@ -1,6 +1,8 @@
-import shutil
+import os
+import re
 import time
 import random
+from pathlib import Path
 from tqdm import tqdm
 import requests
 import urllib.parse
@@ -8,12 +10,26 @@ from bs4 import BeautifulSoup
 from urllib3 import Retry
 from requests.adapters import HTTPAdapter
 
-requests.adapters.DEFAULT_RETRIES = 3  # type: ignore
 
-global_session = requests.Session()
-retry = Retry(total=10, backoff_factor=3, backoff_max=10, status_forcelist=[500, 502, 503, 504])
-global_session.mount('https', HTTPAdapter(max_retries=retry))
-global_session.mount('http', HTTPAdapter(max_retries=retry))
+def create_retry_session(total: int, backoff_factor: float) -> requests.Session:
+    session = requests.Session()
+    retry = Retry(
+        total=total,
+        backoff_factor=backoff_factor,
+        backoff_max=10,
+        status_forcelist=[429, 500, 502, 503, 504],
+        # 限流响应可能要求等待几个小时，会拖到整个任务超时，只按自己的退避节奏重试
+        respect_retry_after_header=False,
+        # 重试耗尽后交还最后一次响应，由调用方按状态码处理
+        raise_on_status=False,
+    )
+    # requests 按前缀长度匹配适配器，必须写全 https://，否则会输给内置的零重试适配器
+    session.mount('https://', HTTPAdapter(max_retries=retry))
+    session.mount('http://', HTTPAdapter(max_retries=retry))
+    return session
+
+
+global_session = create_retry_session(total=5, backoff_factor=3)
 
 
 def safe_get(
@@ -56,6 +72,16 @@ def safe_get(
     return r
 
 
+def is_image(content: bytes) -> bool:
+    """站点的拦截页也会以 200 返回，只能靠文件头判断拿到的是不是图片。"""
+    if content.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'GIF87a', b'GIF89a')):
+        return True
+    if content[4:12] in (b'ftypavif', b'ftypavis') or (content[:4] == b'RIFF' and content[8:12] == b'WEBP'):
+        return True
+    head = content[:1024].lstrip(b'\xef\xbb\xbf \t\r\n').lower()
+    return head.startswith((b'<svg', b'<?xml')) and b'<svg' in head
+
+
 def safe_download(
     url: str,
     path: str,
@@ -75,30 +101,24 @@ def safe_download(
         global global_session
         session = global_session
     url_readable = urllib.parse.unquote(url)
-    r = session.get(url, stream=True, headers=headers, cookies=cookies, timeout=timeout)
-    if verbose:
-        if bar:
-            bar.write('Download {} '.format(url_readable), end='')
-        else:
-            print('Download {} '.format(url_readable), end='')
-    if r.status_code != 200:
-        if verbose:
-            if bar:
-                bar.write('ERROR: {}'.format(r.status_code))
-            else:
-                print('ERROR: {}'.format(r.status_code))
-    else:
-        with open(path, 'wb') as f:
-            r.raw.decode_content = True
-            shutil.copyfileobj(r.raw, f)
+    r = session.get(url, headers=headers, cookies=cookies, timeout=timeout)
     elapsed = r.elapsed.total_seconds()
     if verbose:
+        message = 'Download {} {} in {:.3f}s'.format(url_readable, r.status_code, elapsed)
         if bar:
-            bar.write('{:.3f}s'.format(elapsed))
+            bar.write(message)
         else:
-            print('{:.3f}s'.format(elapsed))
+            print(message)
     if elapsed < cooldown:
         time.sleep(cooldown - elapsed)
+    if r.status_code != 200:
+        raise requests.HTTPError(f'{r.status_code}: {url_readable}', request=r.request, response=r)
+    if not is_image(r.content):
+        raise ValueError(f'下载到的内容不是图片: {url_readable}')
+    temp_path = f'{path}.part'
+    with open(temp_path, 'wb') as f:
+        f.write(r.content)
+    os.replace(temp_path, path)
     return r
 
 
@@ -136,93 +156,58 @@ def title_to_url(title):
 
 
 def clean_title(title):
-    import re
     cleaned = re.sub(r'^(File|文件|Image|图像):', '', title, flags=re.IGNORECASE).strip()
     return cleaned.replace('_', ' ')
 
 
-def resolve_bwiki_image_url(api_url, titles, headers=None):
-    if not titles:
-        return {}
-    if headers is None:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        }
-    
-    from urllib3 import Retry
-    from requests.adapters import HTTPAdapter
-    import requests
-    s = requests.Session()
-    retries = Retry(total=5, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
-    s.mount('https://', HTTPAdapter(max_retries=retries))
-    s.mount('http://', HTTPAdapter(max_retries=retries))
-    
+def resolve_wiki_image_urls(api_url: str, titles: list[str], headers: dict) -> dict[str, str]:
+    """批量查询 MediaWiki 图片地址，返回 {去掉命名空间的标题: 图片地址}。"""
     resolved = {}
     for i in range(0, len(titles), 50):
-        batch = titles[i:i+50]
         params = {
-            "action": "query",
-            "titles": "|".join(batch),
-            "prop": "imageinfo",
-            "iiprop": "url",
-            "format": "json"
+            'action': 'query',
+            'titles': '|'.join(titles[i:i + 50]),
+            'prop': 'imageinfo',
+            'iiprop': 'url',
+            'format': 'json',
         }
-        try:
-            r = s.get(api_url, params=params, headers=headers, timeout=10)
-            data = r.json()
-            pages = data.get("query", {}).get("pages", {})
-            for pid, pinfo in pages.items():
-                title = pinfo.get("title")
-                ii = pinfo.get("imageinfo")
-                if ii:
-                    resolved[clean_title(title)] = ii[0]["url"]
-        except Exception as e:
-            print(f"警告: 批量查询 Bwiki 图片 URL 失败: {e}")
+        r = global_session.get(api_url, params=params, headers=headers, timeout=30)
+        if r.status_code != 200:
+            raise requests.HTTPError(f'{api_url} 返回 {r.status_code}', request=r.request, response=r)
+        for page in r.json().get('query', {}).get('pages', {}).values():
+            if page.get('imageinfo'):
+                resolved[clean_title(page['title'])] = page['imageinfo'][0]['url']
     return resolved
 
 
-def download_bwiki_missing_assets(api_url, missing_assets, dest_dir, headers=None):
-    """
-    missing_assets: dict of {local_filename: [bwiki_file_title1, bwiki_file_title2, ...]}
-    dest_dir: Path object where files should be saved
-    """
-    if not missing_assets:
-        return
-        
-    from pathlib import Path
-    dest_dir = Path(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    
-    actually_missing = {}
-    for filename, titles in missing_assets.items():
-        if not (dest_dir / filename).exists():
-            actually_missing[filename] = titles
-            
-    if not actually_missing:
-        return
-        
-    print(f"[Bwiki] 发现 {len(actually_missing)} 个需要下载的素材。")
-    
-    all_titles = []
-    for titles in actually_missing.values():
-        all_titles.extend(titles)
-    all_titles = list(set(all_titles))
-    
-    resolved = resolve_bwiki_image_url(api_url, all_titles, headers)
-    
-    for filename, titles in actually_missing.items():
-        dest_path = dest_dir / filename
-        downloaded = False
-        for title in titles:
-            img_url = resolved.get(clean_title(title))
-            if img_url:
-                try:
-                    print(f"正在下载 {filename} (自 {title})...")
-                    safe_download(img_url, str(dest_path), headers=headers, cooldown=0.5, verbose=True)
-                    downloaded = True
-                    break
-                except Exception as e:
-                    print(f"警告: 从 {title} 下载 {filename} 失败: {e}")
-        if not downloaded:
-            print(f"错误: 无法下载 {filename} (尝试过的标题: {titles})")
+def download_wiki_icons(api_url: str, icons: dict[str, list[str]], dest_dir: Path, headers: dict) -> None:
+    """下载本地还没有的图标。
 
+    icons: {本地文件名: [Wiki 上可能的文件标题, ...]}
+    图标只影响展示，缺图时标签退回纯文字，所以这里的失败只提示、不中断。
+    """
+    missing = {name: titles for name, titles in icons.items() if not (dest_dir / name).exists()}
+    if not missing:
+        return
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    all_titles = sorted({title for titles in missing.values() for title in titles})
+    try:
+        resolved = resolve_wiki_image_urls(api_url, all_titles, headers)
+    except (requests.RequestException, ValueError) as e:
+        print(f'警告: 查询图标地址失败，本次不下载新图标: {e}')
+        return
+
+    unavailable = []
+    for name, titles in missing.items():
+        url = next((resolved[clean_title(t)] for t in titles if clean_title(t) in resolved), None)
+        if url is None:
+            unavailable.append(name)
+            continue
+        try:
+            safe_download(url, str(dest_dir / name), headers=headers, cooldown=0.5)
+        except (requests.RequestException, ValueError) as e:
+            print(f'警告: 下载图标 {name} 失败: {e}')
+            unavailable.append(name)
+    if unavailable:
+        print(f'{len(unavailable)} 个标签没有图标，使用纯文字: {"、".join(sorted(unavailable))}')

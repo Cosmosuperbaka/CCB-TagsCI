@@ -1,60 +1,40 @@
+"""依次运行全部 Extra Tags 爬虫，单个失败不影响其余作品。"""
 import os
-import sys
 import subprocess
+import sys
 from pathlib import Path
 
-def main():
-    print("=== 开始执行所有 Extra Tags 爬虫程序 ===")
-    
-    script_dir = Path(__file__).resolve().parent
-    crawlers = []
-    
-    # 扫描子目录下的 crawler.py 文件
-    for root, dirs, files in os.walk(script_dir):
-        for file in files:
-            if file == "crawler.py":
-                crawlers.append(Path(root) / file)
-                
-    crawlers = sorted(crawlers)
-    print(f"共发现 {len(crawlers)} 个爬虫程序:")
-    for c in crawlers:
-        print(f"  - {c.relative_to(script_dir.parent)}")
-        
+CRAWLER_ROOT = Path(__file__).resolve().parent
+
+
+def run_crawlers(root: Path) -> list[str]:
+    """返回运行失败的作品目录名。"""
+    crawlers = sorted(root.glob("*/crawler.py"))
+    if not crawlers:
+        raise FileNotFoundError(f"没有找到任何爬虫: {root}")
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            filter(None, [str(CRAWLER_ROOT.parent), os.environ.get("PYTHONPATH")])
+        ),
+        # 子进程与本进程交替输出，不关缓冲日志顺序会错乱
+        "PYTHONUNBUFFERED": "1",
+    }
+
     failed = []
     for crawler in crawlers:
-        relative_path = crawler.relative_to(script_dir.parent)
-        print(f"\n[运行] {relative_path}...")
-        
-        try:
-            # 运行爬虫脚本，继承环境变量 PYTHONPATH
-            env = os.environ.copy()
-            # 将项目根目录添加到 PYTHONPATH 中
-            project_root = script_dir.parent
-            if "PYTHONPATH" in env:
-                env["PYTHONPATH"] = f"{project_root}{os.pathsep}{env['PYTHONPATH']}"
-            else:
-                env["PYTHONPATH"] = str(project_root)
-                
-            res = subprocess.run([sys.executable, str(crawler)], env=env)
-            if res.returncode != 0:
-                print(f"[错误] {relative_path} 运行失败，退出码: {res.returncode}")
-                failed.append(relative_path)
-            else:
-                print(f"[成功] {relative_path} 顺利执行完成。")
-        except Exception as e:
-            print(f"[错误] 执行 {relative_path} 时发生异常: {e}")
-            failed.append(relative_path)
-            
-    print("\n=== 执行报告 ===")
-    print(f"总计: {len(crawlers)} | 成功: {len(crawlers) - len(failed)} | 失败: {len(failed)}")
-    if failed:
-        print("以下爬虫运行失败:")
-        for f in failed:
-            print(f"  - {f}")
-        sys.exit(1)
-    else:
-        print("所有爬虫顺利执行成功！")
-        sys.exit(0)
+        name = crawler.parent.name
+        print(f"\n[运行] {name}", flush=True)
+        if subprocess.run([sys.executable, str(crawler)], env=env).returncode != 0:
+            failed.append(name)
+            if os.environ.get("GITHUB_ACTIONS"):
+                print(f"::error title=Extra Tags 爬虫失败::{name}，已保留原有数据", flush=True)
+
+    print(f"\n总计 {len(crawlers)} 个，成功 {len(crawlers) - len(failed)} 个，失败 {len(failed)} 个。")
+    for name in failed:
+        print(f"  - {name}")
+    return failed
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(1 if run_crawlers(CRAWLER_ROOT) else 0)
