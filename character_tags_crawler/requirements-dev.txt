@@ -9,4 +9,4 @@ mwparserfromhell
 mplfonts
 pypinyin
 opencc
-dotenv
+python-dotenv
